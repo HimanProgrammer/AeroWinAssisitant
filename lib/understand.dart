@@ -21,6 +21,42 @@ String? understand(String raw) {
     return 'plan my list';
   }
 
+  // Name: "call me Himanshu" keeps the user's words.
+  if (RegExp(r'^\s*(call me|my name is)\s+\S', caseSensitive: false)
+      .hasMatch(raw)) {
+    return raw.trim();
+  }
+  if (RegExp(
+    r'^\s*(connect|link|set ?up)\s+(to |with )?claude\s*$',
+    caseSensitive: false,
+  ).hasMatch(raw)) {
+    return 'connect claude';
+  }
+  // "What's left?" in English, Hinglish or Hindi: the full pending briefing.
+  if (RegExp(
+        r"^\s*(briefing|brief me|report|what'?s left|what is left|what remains|"
+        r'what (do|should) i (do|work on)( now| next| today)?|'
+        r'kya (kya )?(bacha|baki|baaki|karna)|kya kaam|aaj kya)',
+        caseSensitive: false,
+      ).hasMatch(raw) ||
+      RegExp(r'(बचा|बाकी|बाक़ी|करना है)').hasMatch(raw)) {
+    return 'briefing';
+  }
+  final nudge = RegExp(
+    r'^\s*(?:nudge|check on me|remind me)\s+every\s+(\d+)\s*(m|min|mins|minutes|h|hr|hrs|hours?)\s*$',
+    caseSensitive: false,
+  ).firstMatch(raw);
+  if (nudge != null) {
+    final hours = nudge.group(2)!.toLowerCase().startsWith('h');
+    return 'nudge ${int.parse(nudge.group(1)!) * (hours ? 60 : 1)}';
+  }
+  if (RegExp(
+    r'^\s*(nudges?|check on me) (off|stop)\s*$',
+    caseSensitive: false,
+  ).hasMatch(raw)) {
+    return 'nudge off';
+  }
+
   // A file path (e.g. F:\New folder\drivesync) is handled as-is.
   if (RegExp(r'[A-Za-z]:\s*\\').hasMatch(t)) return raw;
 
