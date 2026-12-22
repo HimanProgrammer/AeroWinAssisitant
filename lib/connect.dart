@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import 'calendar.dart';
 import 'claude.dart';
 import 'meeting.dart';
 import 'phone.dart';
@@ -22,9 +23,26 @@ enum KeyService {
     'Aero uses OpenAI to turn meeting recordings into text. Each recording '
         'you transcribe is uploaded to OpenAI, which bills your account. '
         'The key is saved on this device only.',
+  ),
+  calendar(
+    'Google Calendar',
+    GoogleCalendar.prefix,
+    'https://calendar.google.com/calendar/u/0/r/settings',
+    'On the left, click your calendar under "Settings for my calendars", '
+        'then "Integrate calendar". Copy "Secret address in iCal format" '
+        'and paste it here. Aero can read your events but never change '
+        'them. Keep this address private: it is saved on this device only.',
+    'Secret address',
+    'Open Calendar settings',
   );
 
-  const KeyService(this.label, this.prefix, this.url, this.about);
+  const KeyService(this.label, this.prefix, this.url,
+    this.about, [
+    this.field = 'API key',
+    this.open = 'Get a key',
+  ]);
+  final String field;
+  final String open;
   final String label;
   final String prefix;
   final String url;
@@ -33,6 +51,7 @@ enum KeyService {
   Future<String?> check(String key) => switch (this) {
     claude => Claude(key).check(),
     openAi => OpenAi(key).check(),
+    calendar => GoogleCalendar(key).check(),
   };
 }
 
@@ -68,9 +87,13 @@ class _ConnectClaudeDialogState extends State<ConnectClaudeDialog> {
     if (!k.startsWith(s.prefix) ||
         (s == KeyService.openAi && k.startsWith('sk-ant-'))) {
       setState(
-        () => _error = s == KeyService.claude
-            ? 'A Claude key starts with sk-ant-'
-            : 'That is not an OpenAI key. They start with sk-',
+        () => _error = switch (s) {
+          KeyService.claude => 'A Claude key starts with sk-ant-',
+          KeyService.openAi =>
+            'That is not an OpenAI key. They start with sk-',
+          KeyService.calendar =>
+            'The secret address starts with ${GoogleCalendar.prefix}',
+        },
       );
       return;
     }
@@ -112,7 +135,7 @@ class _ConnectClaudeDialogState extends State<ConnectClaudeDialog> {
             }
           },
           icon: const Icon(Icons.open_in_new),
-          label: const Text('Get a key'),
+          label: Text(widget.service.open),
         ),
         TextField(
           controller: _key,
@@ -121,7 +144,7 @@ class _ConnectClaudeDialogState extends State<ConnectClaudeDialog> {
           enableSuggestions: false,
           onSubmitted: (_) => _connect(),
           decoration: InputDecoration(
-            labelText: 'API key',
+            labelText: widget.service.field,
             hintText: '${widget.service.prefix}…',
             errorText: _error,
             errorMaxLines: 3,

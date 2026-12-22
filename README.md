@@ -56,6 +56,13 @@ stops when you leave. **Always tell the others they are being recorded.**
   OpenAI and billed to your key). `connect claude` adds the summary, decisions
   and action items; your own tasks go on the to-do list.
 
+## Google Calendar
+Say `connect calendar` and paste your calendar's *Secret address in iCal
+format*. It is read-only. Aero lists today's events (`my meetings`), warns you
+5 minutes before each one and offers to open its Meet, Zoom or Teams link
+(`join meeting`), and names meeting notes after the event. With Claude
+connected, today's event names are sent along with your questions.
+
 ## Watches the PC and decides (Windows)
 Aero sees window names, app names, time per app, battery, memory and disk
 space. He does not read what is inside apps. With Claude connected, app names

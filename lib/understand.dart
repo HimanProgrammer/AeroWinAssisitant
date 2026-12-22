@@ -212,6 +212,20 @@ String? understand(String raw) {
 const _agentPhrases = [
   (r'^(connect|link|set ?up) (to |with )?open ?ai$', 'connect openai'),
   (
+    r'^(connect|link|set ?up) (to |with )?(google )?calendar$',
+    'connect calendar',
+  ),
+  (
+    r'^(what |which |show |list |any |next |upcoming )*(google )?'
+        r'(calendar|schedule|meetings?|events?)( do i have| are there)?'
+        r'( today)?$|^(aaj )?(ki |kitni )?meetings?( hai| hain)?$|मीटिंग',
+    'calendar',
+  ),
+  (
+    r'^(join|open)( next)? (meeting|call|google meet|meet)( link)?$',
+    'join meeting',
+  ),
+  (
     r'^(auto(matic)?|always take|always) (meeting )?notes( in meetings)?( on)?$',
     'auto notes on',
   ),

@@ -12,6 +12,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:speech_to_text/speech_to_text.dart';
 import 'package:window_manager/window_manager.dart';
 
+import 'calendar.dart';
 import 'claude.dart';
 import 'connect.dart';
 import 'hud.dart';
@@ -281,6 +282,12 @@ class _FloatingAgentState extends State<FloatingAgent>
     if (!mounted) return;
     _scheduleNudge();
     if (Platform.isWindows) _startWatching();
+    _calendarTimer = Timer.periodic(
+      const Duration(seconds: 30),
+      (_) => _calendarTick(),
+    );
+    await _loadCalendar();
+    if (!mounted) return;
     if (!isDesktop) {
       Phone.listen(_onAssist);
       await _refreshDefault();
@@ -334,6 +341,7 @@ class _FloatingAgentState extends State<FloatingAgent>
         '${open.length > 3 ? ', and ${open.length - 3} more' : ''}.',
       );
     }
+    if (_hasCalendar) parts.add(_calendarLine());
     final now = DateTime.now();
     final due = _reminders.where((r) => r.at.isAfter(now)).toList()
       ..sort((a, b) => a.at.compareTo(b.at));
@@ -411,7 +419,11 @@ class _FloatingAgentState extends State<FloatingAgent>
 
   Future<void> _connect(KeyService service) async {
     final claude = service == KeyService.claude;
-    final pref = claude ? 'claudeKey' : 'openAiKey';
+    final pref = switch (service) {
+      KeyService.claude => 'claudeKey',
+      KeyService.openAi => 'openAiKey',
+      KeyService.calendar => 'calendarUrl',
+    };
     // The dialog needs more room than the small floating window has.
     if (isDesktop && !_panelOpen) await _togglePanel();
     if (!mounted) return;
@@ -425,15 +437,132 @@ class _FloatingAgentState extends State<FloatingAgent>
     if (key == null || !mounted) return;
     if (key.isEmpty) {
       await _prefs?.remove(pref);
+      if (service == KeyService.calendar) _events = const [];
       await _say('${service.label} is disconnected.');
     } else {
       await _prefs?.setString(pref, key);
+      if (service == KeyService.calendar) {
+        await _loadCalendar();
+        await _say('Your calendar is connected. ${_calendarLine()}');
+        return;
+      }
       await _say(
         claude
             ? 'Claude is connected. Ask me anything.'
             : 'OpenAI is connected. I can turn meetings into text now.',
       );
     }
+  }
+
+  // ------------------------------------------------------------- calendar
+
+  List<CalendarEvent> _events = const [];
+  DateTime? _calendarAt;
+  bool _calendarOk = true;
+  Timer? _calendarTimer;
+  final Set<String> _announced = {};
+
+  bool get _hasCalendar => _prefs?.getString('calendarUrl') != null;
+
+  Future<void> _loadCalendar() async {
+    final url = _prefs?.getString('calendarUrl');
+    if (url == null) return;
+    final now = DateTime.now();
+    _calendarAt = now;
+    try {
+      final got = await GoogleCalendar(url).between(
+        DateTime(now.year, now.month, now.day),
+        DateTime(now.year, now.month, now.day + 2),
+      );
+      _calendarOk = true;
+      if (mounted) setState(() => _events = got);
+    } catch (_) {
+      _calendarOk = false; // offline: keep the last events, try again soon
+    }
+  }
+
+  /// Every half minute: refresh now and then, and warn before each event.
+  Future<void> _calendarTick() async {
+    if (!_hasCalendar) return;
+    final now = DateTime.now();
+    if (_calendarAt == null ||
+        now.difference(_calendarAt!) > const Duration(minutes: 10)) {
+      await _loadCalendar();
+    }
+    for (final e in _events) {
+      if (e.allDay) continue;
+      final left = e.start.difference(now);
+      if (left > const Duration(minutes: 5) ||
+          left < const Duration(minutes: -2) ||
+          !_announced.add(e.id)) {
+        continue;
+      }
+      final mins = (left.inSeconds / 60).ceil();
+      final when = mins < 1 ? 'starting now' : 'in $mins min';
+      _log('Reminded you about ${e.title}');
+      await _runIn();
+      if (e.link != null && _watcher.meeting == null) {
+        await _ask(
+          '${e.title} is $when. Shall I open the meeting? (yes / no)',
+          () => _join(e),
+        );
+      } else {
+        await _say('${e.title} is $when.');
+      }
+      return; // one at a time; the next tick handles the rest
+    }
+  }
+
+  List<CalendarEvent> _eventsToday() {
+    final now = DateTime.now();
+    final tomorrow = DateTime(now.year, now.month, now.day + 1);
+    return [
+      for (final e in _events)
+        if (e.start.isBefore(tomorrow) && e.end.isAfter(now)) e,
+    ];
+  }
+
+  String _calendarLine() {
+    if (!_calendarOk && _events.isEmpty) {
+      return "I couldn't read your calendar just now.";
+    }
+    final today = _eventsToday();
+    if (today.isEmpty) return 'Nothing else on your calendar today.';
+    final show = [
+      for (final e in today.take(4)) '${e.title}, ${e.clock}',
+    ];
+    return '${today.length} on your calendar: ${show.join('; ')}'
+        '${today.length > 4 ? '; and ${today.length - 4} more' : ''}.';
+  }
+
+  Future<void> _join(CalendarEvent e) async {
+    // Started directly, not through a command line: the link comes from an
+    // invitation somebody else may have written.
+    final ok = Platform.isAndroid
+        ? await Phone.openUrl(e.link!)
+        : await Process.start(
+            Platform.isWindows ? 'rundll32' : 'xdg-open',
+            [if (Platform.isWindows) 'url.dll,FileProtocolHandler', e.link!],
+            mode: ProcessStartMode.detached,
+          ).then((_) => true, onError: (_) => false);
+    await _say(ok ? 'Opening ${e.title}.' : "I couldn't open the meeting.");
+  }
+
+  /// The calendar's name for the call that just started.
+  String _meetingName(String found) {
+    final now = DateTime.now();
+    final code = RegExp(r'[a-z]{3}-[a-z]{4}-[a-z]{3}').firstMatch(found);
+    CalendarEvent? hit;
+    for (final e in _events) {
+      if (e.allDay || e.link == null) continue;
+      if (code != null && e.link!.contains(code.group(0)!)) return e.title;
+      if (now.isAfter(e.start.subtract(const Duration(minutes: 10))) &&
+          now.isBefore(e.end)) {
+        hit = e;
+      }
+    }
+    // A different code means a different call.
+    return code == null ? hit?.title ?? found : found;
   }
 
   // ------------------------------------------------ watching and deciding
@@ -492,11 +621,11 @@ class _FloatingAgentState extends State<FloatingAgent>
         _log('Went quiet: $about started');
         if (_meeting != null) return;
         if (_auto && _autoNotes) {
-          await _startNotes(about);
+          await _startNotes(_meetingName(about));
         } else {
           await _ask(
             'You are in a meeting. Shall I record it and take notes? (yes / no)',
-            () => _startNotes(about),
+            () => _startNotes(_meetingName(about)),
           );
         }
       case Notice.meetingEnded:
@@ -825,8 +954,22 @@ class _FloatingAgentState extends State<FloatingAgent>
     switch (lower) {
       case 'connect openai':
         await _connect(KeyService.openAi);
+      case 'connect calendar':
+        await _connect(KeyService.calendar);
+      case 'calendar':
+        if (!_hasCalendar) {
+          await _say('Your calendar is not connected. Say: connect calendar.');
+        } else {
+          await _loadCalendar();
+          await _say(_calendarLine());
+        }
+      case 'join meeting':
+        final next = _eventsToday().where((e) => e.link != null).firstOrNull;
+        next == null
+            ? await _say('I see no meeting link on your calendar today.')
+            : await _join(next);
       case 'take notes':
-        await _startNotes(_watcher.meeting ?? 'Meeting');
+        await _startNotes(_meetingName(_watcher.meeting ?? 'Meeting'));
       case 'stop notes':
         await _stopNotes();
       case 'transcribe':
@@ -1054,6 +1197,7 @@ class _FloatingAgentState extends State<FloatingAgent>
       'Tap the mic or type. Say "what is left" or "kya bacha hai" for everything pending. I can: connect claude, ask claude <question>, plan my list, time, date, remind me in 10 min to <x>, '
       'add <task> [30 min], list, done <n>, pending, note <text>, notes, '
       'open <site or app>, security, virus scan, status, mute, hide. '
+      'connect calendar, my meetings, join meeting. '
       'I also watch your PC: take notes, stop notes, meeting notes, apps, '
       'my day, decisions, auto on/off, walk on/off. '
       'With DriveSync open: backup, maintain, scan, storage, daily 9pm.';
@@ -1969,6 +2113,7 @@ class _FloatingAgentState extends State<FloatingAgent>
     _watchTimer?.cancel();
     _walkTimer?.cancel();
     _askTimer?.cancel();
+    _calendarTimer?.cancel();
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
   }
