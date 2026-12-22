@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' show Random;
 import 'dart:ui' show PlatformDispatcher;
 
 import 'package:flutter/material.dart';
@@ -14,9 +15,13 @@ import 'package:window_manager/window_manager.dart';
 import 'claude.dart';
 import 'connect.dart';
 import 'hud.dart';
+import 'mascot.dart';
+import 'meeting.dart';
+import 'pc.dart';
 import 'phone.dart';
 import 'understand.dart';
 import 'updater.dart';
+import 'watch.dart';
 
 /// Port the agent listens on. Any app on this PC can talk through the agent
 /// by sending: POST http://127.0.0.1:47823/say  {"app": "...", "text": "..."}
@@ -63,12 +68,16 @@ Future<void> main() async {
     runApp(const AgentApp());
     return;
   }
+  // Clicking the taskbar icon again calls the running Aero instead of
+  // starting a second one.
+  if (await _callRunning()) exit(0);
   await windowManager.ensureInitialized();
   await hotKeyManager.unregisterAll();
   const options = WindowOptions(
     size: Size(420, 190),
     backgroundColor: Colors.transparent,
-    skipTaskbar: true,
+    skipTaskbar: false, // so he can be pinned to the taskbar
+    title: 'Aero',
     alwaysOnTop: true,
     titleBarStyle: TitleBarStyle.hidden,
   );
@@ -78,6 +87,23 @@ Future<void> main() async {
     // Not shown here: Aero runs up from the bottom of the screen himself.
   });
   runApp(const AgentApp());
+}
+
+/// True when another Aero is already open; it is asked to come up.
+Future<bool> _callRunning() async {
+  final client = HttpClient()..connectionTimeout = const Duration(seconds: 1);
+  try {
+    final req = await client.postUrl(
+      Uri.parse('http://127.0.0.1:$agentPort/show'),
+    );
+    final res = await req.close().timeout(const Duration(seconds: 4));
+    await res.drain<void>();
+    return res.statusCode == 200;
+  } catch (_) {
+    return false;
+  } finally {
+    client.close(force: true);
+  }
 }
 
 class AgentApp extends StatelessWidget {
@@ -145,6 +171,29 @@ class _FloatingAgentState extends State<FloatingAgent>
   Map<String, dynamic>? _status;
   DateTime? _statusAt;
   Timer? _staleCheck;
+
+  // Watching the PC, meetings and his own decisions.
+  final Watcher _watcher = Watcher();
+  PcSnapshot? _pc;
+  Timer? _watchTimer;
+  Timer? _walkTimer;
+  bool _watching = false;
+  bool _driveSyncInstalled = false;
+  Meeting? _meeting; // being recorded now
+  bool _startingNotes = false;
+  int _recordedSeconds = 0;
+  bool _hidden = false;
+  bool _faceLeft = false;
+  Future<void> Function()? _onYes;
+  Timer? _askTimer;
+
+  /// He acts on his own (safe things only) unless you turn it off.
+  bool get _auto => _prefs?.getBool('autoMode') ?? true;
+  bool get _autoNotes => _prefs?.getBool('autoNotes') ?? false;
+  bool get _walks => _prefs?.getBool('walks') ?? true;
+
+  /// Never talk over a call, or into its recording.
+  bool get _quiet => _watcher.meeting != null || _meeting != null;
 
   static const _small = Size(420, 190);
   static const _big = Size(420, 560);
@@ -231,6 +280,7 @@ class _FloatingAgentState extends State<FloatingAgent>
     await _loadDone;
     if (!mounted) return;
     _scheduleNudge();
+    if (Platform.isWindows) _startWatching();
     if (!isDesktop) {
       Phone.listen(_onAssist);
       await _refreshDefault();
@@ -316,7 +366,7 @@ class _FloatingAgentState extends State<FloatingAgent>
     final mins = _prefs?.getInt('nudgeMinutes') ?? 60;
     if (mins <= 0) return;
     _nudgeTimer = Timer.periodic(Duration(minutes: mins), (_) async {
-      if (_openTodos.isEmpty && _reminders.isEmpty) return;
+      if (_quiet || (_openTodos.isEmpty && _reminders.isEmpty)) return;
       await _runIn();
       await _show(AgentMessage('Aero', 'Quick check-in! ${_briefing()}'));
     });
@@ -333,6 +383,7 @@ class _FloatingAgentState extends State<FloatingAgent>
       final startY = home.top + home.height + 60;
       await windowManager.setPosition(Offset(home.left, startY));
       await windowManager.show();
+      _hidden = false;
       await windowManager.setAlwaysOnTop(true);
       if (mounted) setState(() {});
       _hop.repeat(reverse: true);
@@ -356,19 +407,499 @@ class _FloatingAgentState extends State<FloatingAgent>
   }
 
   /// Paste a Claude API key, check it really works, then save it.
-  Future<void> _connectClaude() async {
+  Future<void> _connectClaude() => _connect(KeyService.claude);
+
+  Future<void> _connect(KeyService service) async {
+    final claude = service == KeyService.claude;
+    final pref = claude ? 'claudeKey' : 'openAiKey';
+    // The dialog needs more room than the small floating window has.
+    if (isDesktop && !_panelOpen) await _togglePanel();
+    if (!mounted) return;
     final key = await showDialog<String>(
       context: context,
-      builder: (_) => ConnectClaudeDialog(connected: _claude != null),
+      builder: (_) => ConnectClaudeDialog(
+        connected: _prefs?.getString(pref) != null,
+        service: service,
+      ),
     );
     if (key == null || !mounted) return;
     if (key.isEmpty) {
-      await _prefs?.remove('claudeKey');
-      await _say('Claude is disconnected.');
+      await _prefs?.remove(pref);
+      await _say('${service.label} is disconnected.');
     } else {
-      await _prefs?.setString('claudeKey', key);
-      await _say('Claude is connected. Ask me anything.');
+      await _prefs?.setString(pref, key);
+      await _say(
+        claude
+            ? 'Claude is connected. Ask me anything.'
+            : 'OpenAI is connected. I can turn meetings into text now.',
+      );
     }
+  }
+
+  // ------------------------------------------------ watching and deciding
+
+  Future<void> _startWatching() async {
+    _driveSyncInstalled = _prefs?.getString('drivesyncPath') != null ||
+        File(
+          '${Platform.environment['LOCALAPPDATA']}'
+          r'\Programs\DriveSync\drivesync.exe',
+        ).existsSync();
+    _watchTimer = Timer.periodic(const Duration(seconds: 5), (_) => _watch());
+    _walkTimer = Timer.periodic(const Duration(minutes: 1), (_) {
+      // About every four minutes, when nothing else is going on.
+      if (Random().nextInt(4) == 0) _stroll();
+    });
+  }
+
+  Future<void> _watch() async {
+    if (_watching) return;
+    _watching = true;
+    try {
+      final s = await Pc.snapshot();
+      if (s == null || !mounted) return;
+      _pc = s;
+      if (_meeting != null) {
+        final r = await Pc.recordStatus();
+        _recordedSeconds = (r['seconds'] as num?)?.toInt() ?? 0;
+        if (r['recording'] != true && _meeting != null) {
+          await _stopNotes(why: 'The recording stopped by itself');
+        }
+        if (!mounted) return;
+      }
+      final notices = _watcher.tick(
+        s,
+        DateTime.now(),
+        driveSyncLive: _driveSyncLive,
+        driveSyncInstalled: _driveSyncInstalled,
+      );
+      setState(() {});
+      for (final (n, about) in notices) {
+        await _decide(n, about);
+      }
+    } catch (e, st) {
+      _recordError(e, st, show: false);
+    } finally {
+      _watching = false;
+    }
+  }
+
+  /// What Aero does about a notice. By himself he only does things that are
+  /// easy to undo; anything else he asks about first.
+  Future<void> _decide(Notice n, String about) async {
+    switch (n) {
+      case Notice.meetingStarted:
+        await _voice(_tts.stop);
+        _log('Went quiet: $about started');
+        if (_meeting != null) return;
+        if (_auto && _autoNotes) {
+          await _startNotes(about);
+        } else {
+          await _ask(
+            'You are in a meeting. Shall I record it and take notes? (yes / no)',
+            () => _startNotes(about),
+          );
+        }
+      case Notice.meetingEnded:
+        _log('Meeting ended: $about');
+        if (_meeting != null) await _stopNotes();
+      case Notice.appFrozen:
+        await _alert(
+          '$about has stopped responding. Give it a minute; if it stays '
+          'stuck, close it from Task Manager.',
+        );
+        _log('Warned you that $about was not responding');
+      case Notice.lowDisk:
+        _log('Warned you about low disk space ($about GB free)');
+        if (_driveSyncLive) {
+          await _runIn();
+          await _ask(
+            'Only $about GB is free on this PC. Shall I ask DriveSync to '
+            'move big unused files to Google Drive? (yes / no)',
+            () => _send('maintain'),
+          );
+        } else {
+          await _alert(
+            'Only $about GB is free on this PC. Open DriveSync and say '
+            '"maintain" to make room.',
+          );
+        }
+      case Notice.lowBattery:
+        _log('Warned you about the battery ($about%)');
+        await _alert('Battery is at $about%. Please plug in the charger.');
+      case Notice.takeBreak:
+        _log('Suggested a break after two hours');
+        await _alert('Two hours without a break! Stretch for five minutes.');
+      case Notice.driveSyncClosed:
+        if (_quiet) return;
+        if (_auto) {
+          _log('Opened DriveSync, because it had been closed');
+          await _openThing('drivesync');
+        } else {
+          await _ask(
+            'DriveSync is closed, so nothing is backing up. Open it? (yes / no)',
+            () => _openThing('drivesync'),
+          );
+        }
+    }
+  }
+
+  Future<void> _alert(String text) async {
+    await _runIn();
+    await _say(text);
+  }
+
+  /// Asks a yes/no question; the answer comes by chat or mic.
+  Future<void> _ask(String question, Future<void> Function() onYes) async {
+    _askTimer?.cancel();
+    _onYes = onYes;
+    if (isDesktop && !await windowManager.isVisible()) await _runIn();
+    const wait = Duration(minutes: 2);
+    _askTimer = Timer(wait, () {
+      _onYes = null;
+      if (mounted) setState(() {});
+    });
+    await _show(AgentMessage('Aero', question), stay: wait);
+  }
+
+  void _log(String what) {
+    final now = DateTime.now();
+    final list = [
+      ...?_prefs?.getStringList('decisions'),
+      '${now.toIso8601String()}|$what',
+    ];
+    _prefs?.setStringList(
+      'decisions',
+      list.length > 100 ? list.sublist(list.length - 100) : list,
+    );
+  }
+
+  String _decisionsToday() {
+    final day = DateTime.now().toIso8601String().substring(0, 10);
+    final today = [
+      for (final d in _prefs?.getStringList('decisions') ?? const <String>[])
+        if (d.startsWith(day)) '${d.substring(11, 16)} ${d.split('|').last}',
+    ];
+    if (today.isEmpty) return 'I have not decided anything on my own today.';
+    final last = today.length > 6 ? today.sublist(today.length - 6) : today;
+    return 'Today I did this: ${last.join('. ')}.';
+  }
+
+  /// A few steps along the screen and back.
+  Future<void> _stroll() async {
+    if (!_walks || _hidden || _running || _panelOpen || _quiet) return;
+    if (_listening || _speaking || _onYes != null) return;
+    if (await windowManager.isMinimized()) return;
+    final start = await windowManager.getBounds();
+    // Towards the middle of the screen, so he never leaves it.
+    final steps = start.left > 200 ? -1 : 1;
+    _running = true;
+    try {
+      Future<bool> walk(double from, double to) async {
+        setState(() => _faceLeft = to < from);
+        _hop.repeat(reverse: true);
+        final n = ((to - from).abs() / 3).round();
+        for (var i = 1; i <= n; i++) {
+          final x = from + (to - from) * i / n;
+          await windowManager.setPosition(Offset(x, start.top));
+          await Future<void>.delayed(const Duration(milliseconds: 24));
+          if (i % 15 == 0) {
+            // You dragged him or opened him: leave him where he is.
+            final b = await windowManager.getBounds();
+            if (_panelOpen ||
+                (b.left - x).abs() > 12 ||
+                (b.top - start.top).abs() > 12) {
+              return false;
+            }
+          }
+        }
+        await _hop.animateTo(0);
+        return true;
+      }
+
+      final there = start.left + 170 * steps;
+      if (!await walk(start.left, there)) return;
+      await Future<void>.delayed(const Duration(milliseconds: 1800));
+      final b = await windowManager.getBounds();
+      if (_panelOpen || (b.left - there).abs() > 12) return;
+      if (await walk(there, start.left)) {
+        await windowManager.setPosition(start.topLeft);
+      }
+    } catch (e, st) {
+      _recordError(e, st, show: false);
+    } finally {
+      _hop.animateTo(0);
+      _running = false;
+      if (mounted) setState(() => _faceLeft = false);
+    }
+  }
+
+  // -------------------------------------------------------- meeting notes
+
+  bool _writingUp = false;
+
+  Future<void> _startNotes(String title) async {
+    if (_meeting != null || _startingNotes) {
+      await _say('I am already taking notes.');
+      return;
+    }
+    if (_writingUp) {
+      await _say('I am still writing up the last meeting. One minute.');
+      return;
+    }
+    _startingNotes = true;
+    try {
+      await _voice(_tts.stop);
+      if (_listening) await _toggleMic();
+      final m = Meeting.create(title, DateTime.now());
+      m.audio.parent.createSync(recursive: true);
+      if (!await Pc.record(m.audio.path)) {
+        await _say(
+          Platform.isWindows
+              ? "I couldn't start recording. Check that the disk isn't full."
+              : 'Meeting notes work in Aero for Windows.',
+        );
+        return;
+      }
+      setState(() {
+        _meeting = m;
+        _recordedSeconds = 0;
+      });
+      _log('Started recording: $title');
+      await Future<void>.delayed(const Duration(milliseconds: 1500));
+      final r = await Pc.recordStatus();
+      final missing = r['mic'] != true
+          ? ' I cannot hear your microphone, so only the others are recorded.'
+          : r['sound'] != true
+          ? ' I cannot hear the PC sound, so only you are recorded.'
+          : '';
+      await _show(
+        AgentMessage(
+          'Recording',
+          'Taking notes.$missing Please tell everyone the meeting is being '
+              'recorded. Type "note ..." to add your own.',
+        ),
+        stay: const Duration(seconds: 20),
+      );
+    } finally {
+      _startingNotes = false;
+    }
+  }
+
+  Future<void> _stopNotes({String? why}) async {
+    final m = _meeting;
+    if (m == null) {
+      await _say('I am not recording anything.');
+      return;
+    }
+    _meeting = null; // first, so it cannot be stopped twice
+    final r = await Pc.stopRecording();
+    if (mounted) setState(() {});
+    final secs = (r['seconds'] as num?)?.toInt() ?? 0;
+    final length = secs < 60 ? '$secs seconds' : '${secs ~/ 60} minutes';
+    _log('Stopped recording after $length');
+    await _say(
+      '${why ?? 'Recording saved'} ($length). '
+      '${_openAi == null ? '' : 'Writing the notes now.'}',
+    );
+    await _writeUp(m);
+  }
+
+  OpenAi? get _openAi {
+    final k = _prefs?.getString('openAiKey');
+    return k == null ? null : OpenAi(k);
+  }
+
+  /// Recording -> text -> notes and to-dos. Safe to run again later.
+  Future<void> _writeUp(Meeting m) async {
+    if (_writingUp) return;
+    _writingUp = true;
+    try {
+      var transcript = m.text.existsSync() ? m.text.readAsStringSync() : null;
+      if (transcript == null) {
+        final ai = _openAi;
+        if (ai == null) {
+          m.write(
+            missing:
+                'Recording saved, not turned into text yet. Say "connect '
+                'openai", then "transcribe last meeting".',
+          );
+          await _say(
+            'To turn it into text, say "connect openai", then "transcribe '
+            'last meeting".',
+          );
+          return;
+        }
+        final t = await ai.transcribe(m.audio);
+        if (t.error != null) {
+          m.write(
+            missing: 'Could not make the text: ${t.error} Say "transcribe '
+                'last meeting" to try again.',
+          );
+          await _say(
+            '${t.error} The recording is safe. Say "transcribe last '
+            'meeting" to try again.',
+          );
+          return;
+        }
+        transcript = t.text!;
+        m.text.writeAsStringSync(transcript);
+      }
+      if (transcript.isEmpty) {
+        m.write(missing: 'Nobody spoke in this recording.');
+        await _say('I did not hear anyone speak in that recording.');
+        return;
+      }
+      final c = _claude;
+      if (c == null) {
+        m.write(
+          transcript: transcript,
+          missing: 'No summary: Claude is not connected.',
+        );
+        await _say(
+          'The meeting text is ready. Connect Claude to also get a summary '
+          'and action items. Say "open meeting notes" to read it.',
+        );
+        return;
+      }
+      final r = await c.meeting(transcript, m.typed, userName: _userName);
+      final sum = r.summary;
+      m.write(
+        summary: sum,
+        transcript: transcript,
+        missing: sum == null ? 'No summary: ${r.error}' : null,
+      );
+      if (sum == null) {
+        await _say('The meeting text is ready, but no summary: ${r.error}');
+        return;
+      }
+      final open = {for (final t in _openTodos) '${t['title']}'.toLowerCase()};
+      final mine = [
+        for (final a in sum.actions)
+          if (a.mine && !open.contains(a.task.toLowerCase()))
+            '${a.task}${a.due.isEmpty ? '' : ' (by ${a.due})'}',
+      ];
+      void add() {
+        for (final t in mine) {
+          _todos.add({'title': t, 'minutes': null, 'done': false});
+        }
+        _saveTodos();
+      }
+
+      if (mine.isNotEmpty && _auto) {
+        add();
+        _log('Added ${mine.length} to-dos from the meeting');
+      }
+      await _say(
+        'Meeting notes are ready. ${sum.summary} '
+        '${mine.isEmpty
+            ? ''
+            : _auto
+            ? 'I added ${mine.length} of your tasks to the list. '
+            : ''}'
+        'Say "open meeting notes" to read them.',
+      );
+      if (mine.isNotEmpty && !_auto) {
+        await _ask(
+          'Add ${mine.length} tasks from the meeting to your list? (yes / no)',
+          () async {
+            add();
+            await _say('Added.');
+          },
+        );
+      }
+    } catch (e, st) {
+      _recordError(e, st, show: false);
+      await _say('I could not write the notes: $e');
+    } finally {
+      _writingUp = false;
+    }
+  }
+
+  /// Commands about meetings, open apps and his own decisions.
+  Future<bool> _agentCommand(String lower) async {
+    Future<void> set(String key, bool v, String said) async {
+      await _prefs?.setBool(key, v);
+      await _say(said);
+    }
+
+    switch (lower) {
+      case 'connect openai':
+        await _connect(KeyService.openAi);
+      case 'take notes':
+        await _startNotes(_watcher.meeting ?? 'Meeting');
+      case 'stop notes':
+        await _stopNotes();
+      case 'transcribe':
+        final m = _meeting == null ? Meeting.latest() : null;
+        if (m == null) {
+          await _say(
+            _meeting != null
+                ? 'The meeting is still going. Say "stop notes" first.'
+                : 'There is no recorded meeting yet.',
+          );
+        } else {
+          if (_openAi != null) await _say('Working on ${m.title}…');
+          await _writeUp(m);
+        }
+      case 'open meeting notes':
+        final m = _meeting ?? Meeting.latest();
+        if (m == null || !m.notes.existsSync()) {
+          await _say('There are no meeting notes yet.');
+        } else {
+          // Notepad can always open it; .md may have no program set.
+          await Process.start(
+            'notepad.exe',
+            [m.notes.path],
+            mode: ProcessStartMode.detached,
+          );
+          await _say('Opening the notes.');
+        }
+      case 'apps':
+        final apps = _pc?.apps ?? const [];
+        await _say(
+          !Platform.isWindows
+              ? 'I can only see open apps on Windows.'
+              : apps.isEmpty
+              ? 'No apps are open.'
+              : '${apps.length} app${apps.length == 1 ? ' is' : 's are'} '
+                    'open: ${apps.join(', ')}.',
+        );
+      case 'usage':
+        final u = _watcher.usageLine();
+        await _say(u.isEmpty ? 'I have not seen enough yet.' : 'Today: $u.');
+      case 'decisions':
+        await _say(_decisionsToday());
+      case 'auto on':
+        await set(
+          'autoMode',
+          true,
+          'Okay, I will act on my own: go quiet in calls, open DriveSync and '
+              'add your meeting tasks. I still ask before recording or '
+              'moving files.',
+        );
+      case 'auto off':
+        await set('autoMode', false, 'Okay, I will ask you first.');
+      case 'auto notes on':
+        await _prefs?.setBool('autoMode', true);
+        await set(
+          'autoNotes',
+          true,
+          'I will record every meeting from now on. Always tell the others. '
+              'Say "auto notes off" to stop.',
+        );
+      case 'auto notes off':
+        await set('autoNotes', false, 'I will ask before recording.');
+      case 'walk on':
+        await set('walks', true, 'I will stretch my legs now and then!');
+        unawaited(
+          Future.delayed(const Duration(seconds: 6), _stroll),
+        );
+      case 'walk off':
+        await set('walks', false, 'Okay, I will stand still.');
+      default:
+        return false;
+    }
+    return true;
   }
 
   Future<void> _setDefault() async {
@@ -396,7 +927,11 @@ class _FloatingAgentState extends State<FloatingAgent>
   Future<void> _handle(HttpRequest req) async {
     final res = req.response;
     try {
-      if (req.method == 'GET' && req.uri.path == '/ping') {
+      // Web pages must not be able to give Aero orders; apps on this PC
+      // don't send an Origin.
+      if (req.headers.value('origin') != null) {
+        res.statusCode = HttpStatus.forbidden;
+      } else if (req.method == 'GET' && req.uri.path == '/ping') {
         res.write('ok');
       } else if (req.method == 'POST' && req.uri.path == '/commands/take') {
         // DriveSync collects typed commands here every few seconds.
@@ -505,6 +1040,7 @@ class _FloatingAgentState extends State<FloatingAgent>
   Future<void> _summon({String? reason}) async {
     if (isDesktop) {
       if (await windowManager.isVisible()) {
+        if (await windowManager.isMinimized()) await windowManager.restore();
         await windowManager.setAlwaysOnTop(true);
       } else {
         await _runIn();
@@ -518,6 +1054,8 @@ class _FloatingAgentState extends State<FloatingAgent>
       'Tap the mic or type. Say "what is left" or "kya bacha hai" for everything pending. I can: connect claude, ask claude <question>, plan my list, time, date, remind me in 10 min to <x>, '
       'add <task> [30 min], list, done <n>, pending, note <text>, notes, '
       'open <site or app>, security, virus scan, status, mute, hide. '
+      'I also watch your PC: take notes, stop notes, meeting notes, apps, '
+      'my day, decisions, auto on/off, walk on/off. '
       'With DriveSync open: backup, maintain, scan, storage, daily 9pm.';
 
   final List<String> _notes = [];
@@ -893,6 +1431,7 @@ class _FloatingAgentState extends State<FloatingAgent>
       }
       return true;
     }
+    if (await _agentCommand(lower)) return true;
     if (lower == 'connect claude') {
       await _connectClaude();
       return true;
@@ -1067,6 +1606,13 @@ class _FloatingAgentState extends State<FloatingAgent>
     }
     final note = RegExp(r'^note\s+(.+)$').firstMatch(text);
 
+    if (note != null && _meeting != null) {
+      _meeting!
+        ..addNote(note.group(1)!, now)
+        ..write(missing: 'This meeting is still being recorded.');
+      await _say('Added to the meeting notes.');
+      return true;
+    }
     if (note != null) {
       _notes.add(note.group(1)!);
       _saveNotes();
@@ -1104,6 +1650,23 @@ class _FloatingAgentState extends State<FloatingAgent>
     if (said.isEmpty) return;
     _input.clear();
     setState(() => _chat.add((true, said)));
+
+    // Answer to something Aero asked ("Shall I take notes?").
+    final onYes = _onYes;
+    _onYes = null;
+    _askTimer?.cancel();
+    if (onYes != null) {
+      final reply = said.toLowerCase().replaceAll(RegExp(r'[^a-zऀ-ॿ ]'), '');
+      if (RegExp(
+        r'^\s*((yes|yeah|yep|sure|ok|okay|please|do it|haan?|ha|ji|y)\b|हाँ|हां)',
+      ).hasMatch(reply)) {
+        return onYes();
+      }
+      if (RegExp(r'^\s*((no|nope|nah|dont|nahi|n)\b|नहीं)').hasMatch(reply)) {
+        await _say('Okay, I will leave it.');
+        return;
+      }
+    }
 
     // Answer to "Shall I add it to your to-do list?"
     final offered = _offeredTask;
@@ -1187,6 +1750,9 @@ class _FloatingAgentState extends State<FloatingAgent>
         if (_userName != null) 'The user is called $_userName.',
         'Now: ${DateTime.now()}.',
         'Pending right now: ${_briefing()}',
+        if (_pc != null) 'Apps open now: ${_pc!.apps.join(', ')}.',
+        if (_watcher.usageLine().isNotEmpty)
+          'Time per app today: ${_watcher.usageLine()}.',
       ].join(' ');
       // Recent conversation gives Claude context; the question is last.
       final history = [
@@ -1291,7 +1857,7 @@ class _FloatingAgentState extends State<FloatingAgent>
   bool _updating = false;
 
   Future<void> _autoUpdate({bool manual = false}) async {
-    if (_updating) return;
+    if (_updating || _quiet || _writingUp) return;
     _updating = true;
     try {
       final next = await Updater.check();
@@ -1321,10 +1887,15 @@ class _FloatingAgentState extends State<FloatingAgent>
     if (isDesktop) {
       _home = await windowManager.getBounds();
       await windowManager.hide();
+      if (mounted) setState(() => _hidden = true);
     }
   }
 
-  Future<void> _show(AgentMessage m, {bool speak = true}) async {
+  Future<void> _show(
+    AgentMessage m, {
+    bool speak = true,
+    Duration stay = const Duration(seconds: 12),
+  }) async {
     _chat.add((false, m.text));
     if (_chat.length > 50) _chat.removeAt(0);
     setState(() {
@@ -1332,10 +1903,10 @@ class _FloatingAgentState extends State<FloatingAgent>
       _last = m;
     });
     _hide?.cancel();
-    _hide = Timer(const Duration(seconds: 12), () {
+    _hide = Timer(stay, () {
       if (mounted) setState(() => _current = null);
     });
-    if (!_muted && speak) {
+    if (!_muted && speak && !_quiet) {
       await _voice(_tts.stop);
       await _voice(() => _tts.speak(m.text));
     }
@@ -1367,6 +1938,14 @@ class _FloatingAgentState extends State<FloatingAgent>
     } else if (choice == 'hide') {
       await _dismiss();
     } else if (choice == 'quit') {
+      if (_meeting != null) {
+        final m = _meeting!;
+        _meeting = null;
+        await Pc.stopRecording();
+        m.write(
+          missing: 'Aero was closed. Say "transcribe last meeting" to finish.',
+        );
+      }
       await _server?.close(force: true);
       if (isDesktop) {
         await hotKeyManager.unregisterAll();
@@ -1387,6 +1966,9 @@ class _FloatingAgentState extends State<FloatingAgent>
     _bob.dispose();
     _hop.dispose();
     _nudgeTimer?.cancel();
+    _watchTimer?.cancel();
+    _walkTimer?.cancel();
+    _askTimer?.cancel();
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
   }
@@ -1463,6 +2045,8 @@ class _FloatingAgentState extends State<FloatingAgent>
                 onMic: _toggleMic,
                 todos: _todos,
                 onToggleTodo: _toggleTodo,
+                pc: _pc,
+                usage: _watcher.usageLine(),
               ),
             ),
           SizedBox(
@@ -1509,11 +2093,38 @@ class _FloatingAgentState extends State<FloatingAgent>
                                     color: scheme.onPrimaryContainer,
                                   ),
                                 ),
+                                if (_onYes != null)
+                                  Row(
+                                    children: [
+                                      TextButton(
+                                        onPressed: () => _send('yes'),
+                                        child: const Text('Yes'),
+                                      ),
+                                      TextButton(
+                                        onPressed: () => _send('no'),
+                                        child: const Text('No'),
+                                      ),
+                                    ],
+                                  ),
                               ],
                             ),
                           ),
                   ),
                 ),
+                if (_meeting != null)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 6),
+                    child: ActionChip(
+                      tooltip: 'Recording. Click to stop.',
+                      backgroundColor: Colors.red,
+                      labelStyle: const TextStyle(color: Colors.white),
+                      label: Text(
+                        '● ${_recordedSeconds ~/ 60}:'
+                        '${(_recordedSeconds % 60).toString().padLeft(2, '0')}',
+                      ),
+                      onPressed: _stopNotes,
+                    ),
+                  ),
                 // Drag him anywhere; tap to repeat; right-click for the menu.
                 GestureDetector(
                   onPanStart: isDesktop ? (_) => windowManager.startDragging() : null,
@@ -1547,9 +2158,20 @@ class _FloatingAgentState extends State<FloatingAgent>
                               ]
                             : const [],
                       ),
-                      child: Image.asset(
-                        'assets/agent_mascot.webp',
-                        height: 170,
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 14),
+                        child: LiveMascot(
+                          height: 170,
+                          active: !_hidden,
+                          faceLeft: _faceLeft,
+                          mood: _listening
+                              ? MascotMood.listening
+                              : _thinking || _writingUp
+                              ? MascotMood.thinking
+                              : _speaking
+                              ? MascotMood.speaking
+                              : MascotMood.idle,
+                        ),
                       ),
                     ),
                   ),
@@ -1577,7 +2199,12 @@ class _MonitorPanel extends StatelessWidget {
     required this.onMic,
     required this.todos,
     required this.onToggleTodo,
+    this.pc,
+    this.usage = '',
   });
+
+  final PcSnapshot? pc;
+  final String usage;
 
   final bool listening;
   final VoidCallback onMic;
@@ -1770,6 +2397,31 @@ class _MonitorPanel extends StatelessWidget {
                         ),
                       ),
                     ),
+                ],
+                if (pc case final p?) ...[
+                  const Divider(),
+                  Text('This PC', style: theme.textTheme.titleSmall),
+                  row(Icons.apps, 'Open apps', '${p.apps.length}'),
+                  Text(p.apps.join(', '), style: theme.textTheme.bodySmall),
+                  if (usage.isNotEmpty)
+                    Padding(
+                      padding: const EdgeInsets.only(top: 6),
+                      child: Text(
+                        'Today: $usage',
+                        style: theme.textTheme.bodySmall,
+                      ),
+                    ),
+                  row(
+                    Icons.memory,
+                    'Memory used',
+                    '${p.memory}%',
+                    color: p.memory >= 90 ? Colors.red : null,
+                  ),
+                  row(
+                    Icons.storage,
+                    'Free space',
+                    '${p.freeGb.toStringAsFixed(0)} GB',
+                  ),
                 ],
                 ...children.skip(1),
               ],

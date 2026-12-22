@@ -42,6 +42,37 @@ The key is stored only on this PC. Then:
 - `plan my list`: Claude estimates minutes for each to-do task and puts
   them in the best order
 
+## Meeting notes (Windows)
+When you join a Google Meet, Zoom or Teams call, Aero goes quiet and asks
+whether to take notes. He records only after you say yes (or after
+`auto notes on`). A red timer shows while he records; click it to stop, or he
+stops when you leave. **Always tell the others they are being recorded.**
+
+- `take notes`, `stop notes`, `note <text>` (adds your own line),
+  `open meeting notes`, `transcribe last meeting`
+- Files go to `Documents\Aero Notes`: the recording (.wav), text (.txt) and
+  notes (.md)
+- `connect openai` turns the recording into text (the audio is uploaded to
+  OpenAI and billed to your key). `connect claude` adds the summary, decisions
+  and action items; your own tasks go on the to-do list.
+
+## Watches the PC and decides (Windows)
+Aero sees window names, app names, time per app, battery, memory and disk
+space. He does not read what is inside apps. With Claude connected, app names
+and time per app are sent along with your questions; window titles are not.
+
+- `apps`, `my day`, `decisions` (what he did on his own), `auto on/off`
+- On his own: goes quiet in calls, opens DriveSync if it has been closed for
+  10 minutes (once a day), adds your meeting tasks, warns about frozen apps,
+  low disk, low battery and long work without a break
+- Asks first: recording, moving files. He never closes apps, deletes, sends or
+  buys anything.
+- `walk on/off`: strolls along the screen now and then
+
+## Pin to the taskbar
+Right-click Aero's icon on the taskbar and choose **Pin to taskbar**. Clicking
+it later calls him.
+
 ## Updates itself
 About 20 seconds after starting, and every 6 hours, the assistant checks
 the Releases page. When there's a new build he says so, downloads it,

@@ -2,13 +2,50 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import 'claude.dart';
+import 'meeting.dart';
 import 'phone.dart';
 
-/// Paste a Claude API key; it is only returned once Anthropic accepts it.
+/// A service Aero can use with your own API key.
+enum KeyService {
+  claude(
+    'Claude',
+    'sk-ant-',
+    'https://console.anthropic.com/settings/keys',
+    'Create an API key in the Claude Console and paste it here. It is '
+        'saved on this device only. Claude bills API use separately from a '
+        'Claude subscription.',
+  ),
+  openAi(
+    'OpenAI',
+    'sk-',
+    'https://platform.openai.com/api-keys',
+    'Aero uses OpenAI to turn meeting recordings into text. Each recording '
+        'you transcribe is uploaded to OpenAI, which bills your account. '
+        'The key is saved on this device only.',
+  );
+
+  const KeyService(this.label, this.prefix, this.url, this.about);
+  final String label;
+  final String prefix;
+  final String url;
+  final String about;
+
+  Future<String?> check(String key) => switch (this) {
+    claude => Claude(key).check(),
+    openAi => OpenAi(key).check(),
+  };
+}
+
+/// Paste an API key; it is only returned once the service accepts it.
 /// Pops the key, '' to disconnect, or null when cancelled.
 class ConnectClaudeDialog extends StatefulWidget {
-  const ConnectClaudeDialog({super.key, required this.connected});
+  const ConnectClaudeDialog({
+    super.key,
+    required this.connected,
+    this.service = KeyService.claude,
+  });
   final bool connected;
+  final KeyService service;
 
   @override
   State<ConnectClaudeDialog> createState() => _ConnectClaudeDialogState();
@@ -27,15 +64,21 @@ class _ConnectClaudeDialogState extends State<ConnectClaudeDialog> {
 
   Future<void> _connect() async {
     final k = _key.text.trim();
-    if (!k.startsWith('sk-ant-')) {
-      setState(() => _error = 'A Claude key starts with sk-ant-');
+    final s = widget.service;
+    if (!k.startsWith(s.prefix) ||
+        (s == KeyService.openAi && k.startsWith('sk-ant-'))) {
+      setState(
+        () => _error = s == KeyService.claude
+            ? 'A Claude key starts with sk-ant-'
+            : 'That is not an OpenAI key. They start with sk-',
+      );
       return;
     }
     setState(() {
       _busy = true;
       _error = null;
     });
-    final error = await Claude(k).check();
+    final error = await s.check(k);
     if (!mounted) return;
     if (error == null) {
       Navigator.pop(context, k);
@@ -50,21 +93,21 @@ class _ConnectClaudeDialogState extends State<ConnectClaudeDialog> {
   @override
   Widget build(BuildContext context) => AlertDialog(
     scrollable: true,
-    title: Text(widget.connected ? 'Claude is connected' : 'Connect Claude'),
+    title: Text(
+      widget.connected
+          ? '${widget.service.label} is connected'
+          : 'Connect ${widget.service.label}',
+    ),
     content: Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        const Text(
-          'Create an API key in the Claude Console and paste it here. It is '
-          'saved on this device only. Claude bills API use separately from a '
-          'Claude subscription.',
-        ),
+        Text(widget.service.about),
         TextButton.icon(
           onPressed: () async {
-            const url = 'https://console.anthropic.com/settings/keys';
+            final url = widget.service.url;
             if (!await Phone.openUrl(url)) {
-              await Clipboard.setData(const ClipboardData(text: url));
+              await Clipboard.setData(ClipboardData(text: url));
               if (mounted) setState(() => _error = 'Link copied: $url');
             }
           },
@@ -79,7 +122,7 @@ class _ConnectClaudeDialogState extends State<ConnectClaudeDialog> {
           onSubmitted: (_) => _connect(),
           decoration: InputDecoration(
             labelText: 'API key',
-            hintText: 'sk-ant-…',
+            hintText: '${widget.service.prefix}…',
             errorText: _error,
             errorMaxLines: 3,
           ),

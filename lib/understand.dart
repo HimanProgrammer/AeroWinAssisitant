@@ -57,6 +57,17 @@ String? understand(String raw) {
     return 'nudge off';
   }
 
+  // Meetings, what Aero watches, and his own decisions.
+  final plain = raw
+      .toLowerCase()
+      .replaceAll(RegExp(r'[?!.,]+'), ' ')
+      .replaceAll(RegExp(r'\b(please|aero|hey|the|my)\b'), ' ')
+      .replaceAll(RegExp(r'\s+'), ' ')
+      .trim();
+  for (final (pattern, command) in _agentPhrases) {
+    if (RegExp(pattern).hasMatch(plain)) return command;
+  }
+
   // A file path (e.g. F:\New folder\drivesync) is handled as-is.
   if (RegExp(r'[A-Za-z]:\s*\\').hasMatch(t)) return raw;
 
@@ -197,6 +208,52 @@ String? understand(String raw) {
 
   return null;
 }
+
+const _agentPhrases = [
+  (r'^(connect|link|set ?up) (to |with )?open ?ai$', 'connect openai'),
+  (
+    r'^(auto(matic)?|always take|always) (meeting )?notes( in meetings)?( on)?$',
+    'auto notes on',
+  ),
+  (r'^(auto(matic)?|always) (meeting )?notes off$', 'auto notes off'),
+  (
+    r'^(start |begin |take )(taking )?(meeting )?(notes|recording)'
+        r'( (of |for |in |during )?(this |a )?(google )?(meet(ing)?|call))?'
+        r'( now)?$',
+    'take notes',
+  ),
+  (r'^(start )?record( this)?( meeting| call)?$', 'take notes'),
+  (r'^meeting (ke |ka )?notes? (lo|likho|banao)$', 'take notes'),
+  (
+    r'^(stop|finish|end) (taking )?(meeting )?(notes?|recording|meeting)$',
+    'stop notes',
+  ),
+  (r'^transcribe( last)?( meeting| recording)?$', 'transcribe'),
+  (
+    r'^(show |open |read )?(last )?meeting (notes|summary)( file)?$|'
+        r'^(show|open|read) last meeting$',
+    'open meeting notes',
+  ),
+  (
+    r'^(what |which |show |list )?(all )?(open |running )?app(lication)?s?'
+        r'( are)?( open| running)?$|^what am i (using|working on|doing)$',
+    'apps',
+  ),
+  (
+    r'^(how was |show )?(day|screen time|app usage|usage)( today)?$|'
+        r'^where did (i spend )?time( go)?( today)?$',
+    'usage',
+  ),
+  (
+    r'^(show |what )?(own )?decisions$|^what (did|have) you '
+        r'(do|done|decide|decided)( today)?$',
+    'decisions',
+  ),
+  (r'^auto(pilot| mode)? on$|^take (your )?own decisions?$', 'auto on'),
+  (r'^auto(pilot| mode)? off$|^ask (me )?(first|before.*)$', 'auto off'),
+  (r'^(walk|walking|moves?) off$|^(stand|stay) still$', 'walk off'),
+  (r'^(walk|walking|moves?) on$|^(move|walk) around$', 'walk on'),
+];
 
 String _unit(String u) => u.startsWith('h')
     ? 'hours'
