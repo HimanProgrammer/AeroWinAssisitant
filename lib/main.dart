@@ -12,6 +12,9 @@ import 'package:speech_to_text/speech_to_text.dart';
 import 'package:window_manager/window_manager.dart';
 
 import 'claude.dart';
+import 'connect.dart';
+import 'hud.dart';
+import 'phone.dart';
 import 'understand.dart';
 import 'updater.dart';
 
@@ -72,7 +75,7 @@ Future<void> main() async {
   await windowManager.waitUntilReadyToShow(options, () async {
     await windowManager.setAsFrameless();
     await windowManager.setAlignment(Alignment.bottomRight);
-    await windowManager.show();
+    // Not shown here: Aero runs up from the bottom of the screen himself.
   });
   runApp(const AgentApp());
 }
@@ -106,12 +109,23 @@ class FloatingAgent extends StatefulWidget {
 }
 
 class _FloatingAgentState extends State<FloatingAgent>
-    with SingleTickerProviderStateMixin {
+    with TickerProviderStateMixin, WidgetsBindingObserver {
   final FlutterTts _tts = FlutterTts();
   late final AnimationController _bob = AnimationController(
     vsync: this,
     duration: const Duration(milliseconds: 350),
   );
+  /// Fast hop while he runs in from the bottom of the screen.
+  late final AnimationController _hop = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 130),
+  );
+  bool _running = false;
+  Rect? _home; // where he stands when visible (kept when you drag him)
+  Timer? _nudgeTimer;
+  final List<({DateTime at, String what})> _reminders = [];
+  bool _speaking = false;
+  bool _isDefault = true; // hides the setup card until Android answers
   HttpServer? _server;
   AgentMessage? _current;
   AgentMessage? _last;
@@ -124,7 +138,7 @@ class _FloatingAgentState extends State<FloatingAgent>
   SharedPreferences? _prefs;
   final List<Map<String, dynamic>> _todos = [];
   String _serverStatus = 'starting';
-  bool _panelOpen = !isDesktop;
+  bool _panelOpen = false;
   final List<String> _commandQueue = [];
   final List<(bool, String)> _chat = [];
   final TextEditingController _input = TextEditingController();
@@ -141,8 +155,11 @@ class _FloatingAgentState extends State<FloatingAgent>
 
   /// Grows/shrinks the window upward so the agent stays where you put him.
   Future<void> _togglePanel() async {
-    if (!isDesktop) return; // the panel is the whole screen on phones
     final open = !_panelOpen;
+    if (!isDesktop) {
+      setState(() => _panelOpen = open);
+      return;
+    }
     final b = await windowManager.getBounds();
     final size = open ? _big : _small;
     await windowManager.setBounds(
@@ -159,6 +176,7 @@ class _FloatingAgentState extends State<FloatingAgent>
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _voice(() => _tts.setPitch(1.25));
     _voice(() => _tts.setSpeechRate(0.5));
     _registerHotkey();
@@ -172,27 +190,191 @@ class _FloatingAgentState extends State<FloatingAgent>
         _show(
           AgentMessage(
             'Error',
-            '$e. Details saved to aero_errors.log in your AppData folder.',
+            isDesktop
+                ? '$e. Details saved to aero_errors.log in your AppData folder.'
+                : '$e',
           ),
         );
         if (mounted) setState(() => _listening = false);
       }
     });
-    _tts.setStartHandler(() => _bob.repeat(reverse: true));
-    _tts.setCompletionHandler(() => _bob.animateTo(0));
-    _tts.setCancelHandler(() => _bob.animateTo(0));
-    _tts.setErrorHandler((_) => _bob.animateTo(0));
+    void talking(bool on) {
+      if (!mounted) return;
+      on ? _bob.repeat(reverse: true) : _bob.animateTo(0);
+      setState(() => _speaking = on);
+    }
+
+    _tts.setStartHandler(() => talking(true));
+    _tts.setCompletionHandler(() => talking(false));
+    _tts.setCancelHandler(() => talking(false));
+    _tts.setErrorHandler((_) => talking(false));
     _startServer();
     _staleCheck = Timer.periodic(
       const Duration(seconds: 5),
       (_) => mounted ? setState(() {}) : null,
     );
-    _show(
+    _startUp();
+  }
+
+  /// Coming back from Android's settings: refresh the "default" state.
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) _refreshDefault();
+  }
+
+  Future<void> _refreshDefault() async {
+    final v = await Phone.isDefaultAssistant();
+    if (mounted && v != _isDefault) setState(() => _isDefault = v);
+  }
+
+  Future<void> _startUp() async {
+    await _loadDone;
+    if (!mounted) return;
+    _scheduleNudge();
+    if (!isDesktop) {
+      Phone.listen(_onAssist);
+      await _refreshDefault();
+      if (await Phone.launchedByAssist()) {
+        await _onAssist();
+        return;
+      }
+    }
+    await _runIn();
+    final h = DateTime.now().hour;
+    final hello = h < 12
+        ? 'Good morning'
+        : h < 17
+        ? 'Good afternoon'
+        : 'Good evening';
+    final name = _userName;
+    await _show(
       AgentMessage(
-        'Assistant',
-        "Hi! I'm Aero, your personal assistant. Press Ctrl+Alt+Space any time, "
-            'or tap me and type help.',
+        'Aero',
+        '$hello${name == null ? '' : ', $name'}! ${_briefing()}',
       ),
+    );
+  }
+
+  /// The phone's assistant gesture: start listening straight away.
+  Future<void> _onAssist() async {
+    if (_panelOpen) setState(() => _panelOpen = false);
+    if (!_listening) await _toggleMic();
+  }
+
+  String? get _userName => _prefs?.getString('userName');
+
+  /// Everything still pending, in one spoken line.
+  String _briefing() {
+    final parts = <String>[];
+    final open = _openTodos;
+    if (open.isEmpty) {
+      parts.add('Your to-do list is clear.');
+    } else {
+      final mins = open.fold<int>(
+        0,
+        (a, t) => a + ((t['minutes'] as num?)?.toInt() ?? 0),
+      );
+      final top = [
+        for (var i = 0; i < open.length && i < 3; i++)
+          '${i + 1}. ${open[i]['title']}',
+      ];
+      parts.add(
+        '${open.length} ${open.length == 1 ? 'task is' : 'tasks are'} left'
+        '${mins > 0 ? ', about $mins minutes' : ''}: ${top.join(', ')}'
+        '${open.length > 3 ? ', and ${open.length - 3} more' : ''}.',
+      );
+    }
+    final now = DateTime.now();
+    final due = _reminders.where((r) => r.at.isAfter(now)).toList()
+      ..sort((a, b) => a.at.compareTo(b.at));
+    if (due.isNotEmpty) {
+      final m = due.first.at.difference(now).inMinutes;
+      parts.add(
+        '${due.length} reminder${due.length == 1 ? '' : 's'} set; next in '
+        '${m < 1 ? 'under a minute' : '$m min'}: ${due.first.what}.',
+      );
+    }
+    final s = _status;
+    if (_driveSyncLive && s != null) {
+      final pending = (s['pending'] as num?)?.toInt() ?? 0;
+      final failed = (s['failed'] as num?)?.toInt() ?? 0;
+      if (pending > 0) parts.add('$pending files waiting to back up.');
+      if (failed > 0) parts.add('$failed backups failed.');
+      if (pending == 0 && failed == 0) parts.add('Backups are up to date.');
+    }
+    if (_notes.isNotEmpty) {
+      parts.add(
+        'You have ${_notes.length} note${_notes.length == 1 ? '' : 's'}.',
+      );
+    }
+    return parts.join(' ');
+  }
+
+  /// Comes back every N minutes (default 60) when something is pending.
+  void _scheduleNudge() {
+    _nudgeTimer?.cancel();
+    final mins = _prefs?.getInt('nudgeMinutes') ?? 60;
+    if (mins <= 0) return;
+    _nudgeTimer = Timer.periodic(Duration(minutes: mins), (_) async {
+      if (_openTodos.isEmpty && _reminders.isEmpty) return;
+      await _runIn();
+      await _show(AgentMessage('Aero', 'Quick check-in! ${_briefing()}'));
+    });
+  }
+
+  /// Runs up from below the bottom of the screen to his spot, hopping.
+  Future<void> _runIn() async {
+    if (!isDesktop || _running) return;
+    _running = true;
+    try {
+      final b = await windowManager.getBounds();
+      if (await windowManager.isVisible()) _home = b;
+      final home = _home ?? b;
+      final startY = home.top + home.height + 60;
+      await windowManager.setPosition(Offset(home.left, startY));
+      await windowManager.show();
+      await windowManager.setAlwaysOnTop(true);
+      if (mounted) setState(() {});
+      _hop.repeat(reverse: true);
+      const steps = 28;
+      for (var i = 1; i <= steps; i++) {
+        final t = Curves.easeOutBack.transform(i / steps);
+        await windowManager.setPosition(
+          Offset(home.left, startY + (home.top - startY) * t),
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 16));
+      }
+      await windowManager.setPosition(home.topLeft);
+      await _hop.animateTo(0);
+    } catch (e, st) {
+      _recordError(e, st, show: false);
+      await windowManager.show();
+    } finally {
+      _running = false;
+      if (mounted) setState(() {});
+    }
+  }
+
+  /// Paste a Claude API key, check it really works, then save it.
+  Future<void> _connectClaude() async {
+    final key = await showDialog<String>(
+      context: context,
+      builder: (_) => ConnectClaudeDialog(connected: _claude != null),
+    );
+    if (key == null || !mounted) return;
+    if (key.isEmpty) {
+      await _prefs?.remove('claudeKey');
+      await _say('Claude is disconnected.');
+    } else {
+      await _prefs?.setString('claudeKey', key);
+      await _say('Claude is connected. Ask me anything.');
+    }
+  }
+
+  Future<void> _setDefault() async {
+    if (await Phone.openAssistantSettings()) return;
+    await _say(
+      'Open Settings, search for "digital assistant app", and choose Aero.',
     );
   }
 
@@ -322,28 +504,26 @@ class _FloatingAgentState extends State<FloatingAgent>
   /// Brings the agent back on screen and greets with a quick status line.
   Future<void> _summon({String? reason}) async {
     if (isDesktop) {
-      await windowManager.show();
-      await windowManager.setAlwaysOnTop(true);
+      if (await windowManager.isVisible()) {
+        await windowManager.setAlwaysOnTop(true);
+      } else {
+        await _runIn();
+      }
     }
-    final s = _status;
-    var line = _greetings[_greet++ % _greetings.length];
-    if (_driveSyncLive && s != null) {
-      final pending = (s['pending'] as num?)?.toInt() ?? 0;
-      final todos = _openTodos.length;
-      line +=
-          ' ${pending == 0 ? 'Backups are up to date.' : '$pending files waiting to back up.'}'
-          '${todos > 0 ? ' $todos to-do tasks left.' : ''}';
-    }
+    final line = '${_greetings[_greet++ % _greetings.length]} ${_briefing()}';
     await _show(AgentMessage(reason ?? 'Aero', line));
   }
 
   static const _help =
-      'Tap the mic or type. I can: ask claude <question>, plan my list, time, date, remind me in 10 min to <x>, '
+      'Tap the mic or type. Say "what is left" or "kya bacha hai" for everything pending. I can: connect claude, ask claude <question>, plan my list, time, date, remind me in 10 min to <x>, '
       'add <task> [30 min], list, done <n>, pending, note <text>, notes, '
       'open <site or app>, security, virus scan, status, mute, hide. '
       'With DriveSync open: backup, maintain, scan, storage, daily 9pm.';
 
   final List<String> _notes = [];
+  final Completer<void> _loaded = Completer<void>();
+  Future<void> get _loadDone =>
+      _loaded.future.timeout(const Duration(seconds: 3), onTimeout: () {});
 
   Future<void> _loadSaved() async {
     try {
@@ -354,7 +534,10 @@ class _FloatingAgentState extends State<FloatingAgent>
         _todos.addAll((jsonDecode(raw) as List).cast<Map<String, dynamic>>());
       }
       if (mounted) setState(() {});
-    } catch (_) {}
+    } catch (_) {
+    } finally {
+      if (!_loaded.isCompleted) _loaded.complete();
+    }
   }
 
   void _saveNotes() => _prefs?.setStringList('notes', _notes);
@@ -398,8 +581,11 @@ class _FloatingAgentState extends State<FloatingAgent>
     }
     if (!_sttReady) {
       await _say(
-        "I can't use the microphone. Check a mic is connected and "
-        'allowed in Windows Settings > Privacy > Microphone.',
+        isDesktop
+            ? "I can't use the microphone. Check a mic is connected and "
+                  'allowed in Windows Settings > Privacy > Microphone.'
+            : "I can't use the microphone. Allow it in Settings > Apps > "
+                  'Aero > Permissions.',
       );
       return;
     }
@@ -430,6 +616,19 @@ class _FloatingAgentState extends State<FloatingAgent>
   /// if it can't.
   Future<void> _openThing(String target) async {
     final lower = target.toLowerCase().replaceAll(' ', '');
+    if (Platform.isAndroid) {
+      final site = target.contains('.') && !target.contains(' ');
+      final ok =
+          await Phone.openApp(target) ||
+          site &&
+              await Phone.openUrl(
+                target.startsWith('http') ? target : 'https://$target',
+              );
+      await _say(
+        ok ? 'Opening $target.' : "I can't find $target on this phone.",
+      );
+      return;
+    }
     if (lower == 'drivesync' || lower == 'drivesyncapp') {
       final exe = await _findDriveSync();
       if (exe == null) {
@@ -645,8 +844,11 @@ class _FloatingAgentState extends State<FloatingAgent>
           ? Duration(seconds: n)
           : Duration(minutes: n);
       final what = text.substring(text.length - remind.group(3)!.length);
+      final entry = (at: now.add(d), what: what);
+      _reminders.add(entry);
       Timer(d, () async {
-        if (isDesktop) await windowManager.show();
+        _reminders.remove(entry);
+        await _runIn();
         await _show(AgentMessage('Reminder', 'Hey! Time to $what.'));
       });
       await _say(
@@ -691,12 +893,50 @@ class _FloatingAgentState extends State<FloatingAgent>
       }
       return true;
     }
+    if (lower == 'connect claude') {
+      await _connectClaude();
+      return true;
+    }
+    final callMe = RegExp(
+      r'^(?:call me|my name is)\s+(\S.{0,30})$',
+      caseSensitive: false,
+    ).firstMatch(text.trim());
+    if (callMe != null) {
+      final n = callMe
+          .group(1)!
+          .trim()
+          .split(RegExp(r'\s+'))
+          .map((w) => w[0].toUpperCase() + w.substring(1))
+          .join(' ');
+      await _prefs?.setString('userName', n);
+      await _say('Good to meet you, $n. I will remember that.');
+      return true;
+    }
+    if (lower == 'briefing') {
+      await _say(_briefing());
+      return true;
+    }
+    final nudge = RegExp(r'^nudge (\d+|off)$').firstMatch(lower);
+    if (nudge != null) {
+      final v = nudge.group(1)!;
+      final mins = v == 'off' ? 0 : int.parse(v).clamp(5, 24 * 60);
+      await _prefs?.setInt('nudgeMinutes', mins);
+      _scheduleNudge();
+      await _say(
+        mins == 0
+            ? 'Okay, no more check-ins. Say "what is left" any time.'
+            : 'Done. I will check in every $mins minutes.',
+      );
+      return true;
+    }
     final key = RegExp(
       r'^(?:set )?claude (?:api )?key\s+(\S+)$',
       caseSensitive: false,
     ).firstMatch(text);
     if (key != null) {
       final k = key.group(1)!.trim();
+      // Never keep the key in the chat: it would be shown and sent along.
+      _chat.removeWhere((m) => m.$2.contains(k));
       if (!k.startsWith('sk-ant-')) {
         await _say(
           'That does not look like a Claude API key (they start with sk-ant-).',
@@ -704,7 +944,7 @@ class _FloatingAgentState extends State<FloatingAgent>
       } else {
         await _prefs?.setString('claudeKey', k);
         await _say(
-          'Saved your Claude key on this PC. Now try: ask claude what should I do first today?',
+          'Saved your Claude key on this device. Now try: ask claude what should I do first today?',
         );
       }
       return true;
@@ -928,10 +1168,9 @@ class _FloatingAgentState extends State<FloatingAgent>
     return k == null ? null : Claude(k);
   }
 
-  static const _needKey =
-      'To use Claude, get an API key at console.anthropic.com, then type: '
-      'claude key sk-ant-... (it stays on this PC).';
+  static const _needKey = 'Claude is not connected yet. Say: connect claude.';
 
+  static const _wait = 'Thinking…';
   bool _thinking = false;
 
   Future<void> _askClaude(String question) async {
@@ -942,15 +1181,26 @@ class _FloatingAgentState extends State<FloatingAgent>
     }
     if (_thinking) return;
     setState(() => _thinking = true);
-    await _show(AgentMessage('Aero', 'Asking Claude…'));
+    await _show(AgentMessage('Aero', _wait), speak: false);
     try {
+      c.context = [
+        if (_userName != null) 'The user is called $_userName.',
+        'Now: ${DateTime.now()}.',
+        'Pending right now: ${_briefing()}',
+      ].join(' ');
       // Recent conversation gives Claude context; the question is last.
-      final history = [..._chat.reversed.take(10).toList().reversed];
+      final history = [
+        ..._chat.reversed
+            .where((m) => m.$2 != _wait)
+            .take(10)
+            .toList()
+            .reversed,
+      ];
       if (history.isEmpty || history.last.$2 != question) {
         history.add((true, question));
       }
       final reply = await c.chat(history);
-      await _show(AgentMessage('Claude', reply));
+      await _show(AgentMessage('Aero', reply));
     } finally {
       if (mounted) setState(() => _thinking = false);
     }
@@ -1068,10 +1318,13 @@ class _FloatingAgentState extends State<FloatingAgent>
 
   Future<void> _dismiss() async {
     await _voice(_tts.stop);
-    if (isDesktop) await windowManager.hide();
+    if (isDesktop) {
+      _home = await windowManager.getBounds();
+      await windowManager.hide();
+    }
   }
 
-  Future<void> _show(AgentMessage m) async {
+  Future<void> _show(AgentMessage m, {bool speak = true}) async {
     _chat.add((false, m.text));
     if (_chat.length > 50) _chat.removeAt(0);
     setState(() {
@@ -1082,7 +1335,7 @@ class _FloatingAgentState extends State<FloatingAgent>
     _hide = Timer(const Duration(seconds: 12), () {
       if (mounted) setState(() => _current = null);
     });
-    if (!_muted) {
+    if (!_muted && speak) {
       await _voice(_tts.stop);
       await _voice(() => _tts.speak(m.text));
     }
@@ -1132,6 +1385,9 @@ class _FloatingAgentState extends State<FloatingAgent>
     _server?.close(force: true);
     _voice(_tts.stop);
     _bob.dispose();
+    _hop.dispose();
+    _nudgeTimer?.cancel();
+    WidgetsBinding.instance.removeObserver(this);
     super.dispose();
   }
 
@@ -1144,6 +1400,52 @@ class _FloatingAgentState extends State<FloatingAgent>
             _heard.isEmpty ? 'Say a command, e.g. "what time is it"' : _heard,
           )
         : _current;
+    if (!isDesktop) {
+      if (!_panelOpen) {
+        return AssistantHud(
+          mode: _listening
+              ? CoreMode.listening
+              : _thinking
+              ? CoreMode.thinking
+              : _speaking
+              ? CoreMode.speaking
+              : CoreMode.idle,
+          heard: _heard,
+          reply: _last?.text,
+          openTasks: _openTodos.length,
+          claudeConnected: _claude != null,
+          isDefaultAssistant: _isDefault,
+          onMic: _toggleMic,
+          onSend: _send,
+          onOpenPanel: _togglePanel,
+          onConnectClaude: _connectClaude,
+          onSetDefault: _setDefault,
+        );
+      }
+      return PopScope(
+        canPop: false,
+        onPopInvokedWithResult: (didPop, _) {
+          if (!didPop) _togglePanel();
+        },
+        child: Scaffold(
+          body: SafeArea(
+            child: _MonitorPanel(
+              live: _driveSyncLive,
+              status: _status,
+              at: _statusAt,
+              onClose: _togglePanel,
+              chat: _chat,
+              input: _input,
+              onSend: _send,
+              listening: _listening,
+              onMic: _toggleMic,
+              todos: _todos,
+              onToggleTodo: _toggleTodo,
+            ),
+          ),
+        ),
+      );
+    }
     return Scaffold(
       body: Column(
         children: [
@@ -1223,10 +1525,13 @@ class _FloatingAgentState extends State<FloatingAgent>
                   onSecondaryTapDown: (d) => _menu(d.globalPosition),
                   onLongPressStart: (d) => _menu(d.globalPosition),
                   child: AnimatedBuilder(
-                    animation: _bob,
+                    animation: Listenable.merge([_bob, _hop]),
                     builder: (context, child) => Transform.translate(
-                      offset: Offset(0, -8 * _bob.value),
-                      child: child,
+                      offset: Offset(0, -8 * _bob.value - 14 * _hop.value),
+                      child: Transform.rotate(
+                        angle: _running ? (_hop.value - 0.5) * 0.18 : 0,
+                        child: child,
+                      ),
                     ),
                     child: AnimatedContainer(
                       duration: const Duration(milliseconds: 300),

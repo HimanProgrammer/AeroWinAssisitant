@@ -26,9 +26,18 @@ jobs:
       - name: Zip the app
         shell: pwsh
         run: Compress-Archive -Path build/windows/x64/runner/Release/* -DestinationPath Aero-windows.zip
+      # Other branches: a private test download on the run page, not a release.
+      - name: Keep as a test build
+        if: github.ref != 'refs/heads/main'
+        uses: actions/upload-artifact@v4
+        with:
+          name: Aero-windows-test
+          path: Aero-windows.zip
+          retention-days: 14
       # Create the release once, then only replace its files: this never
       # edits or moves the tag (which this repo's token isn't allowed to do).
       - name: Publish on the Releases page
+        if: github.ref == 'refs/heads/main'
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}

@@ -9,13 +9,46 @@ class Claude {
   final String apiKey;
 
   static const model = 'claude-opus-5-5';
-  static const _system =
-      "You are Aero, a friendly floating personal assistant on the user's "
-      'Windows PC. Reply in 1-3 short sentences, plainly, because replies are '
-      'shown in a small speech bubble and read aloud. You cannot run commands '
-      "or touch files yourself. When it helps, tell the user which Aero "
-      'command to type, e.g. "add <task> 15 min", "remind me in 10 min to '
-      '<x>", "backup", "maintain", "list".';
+
+  /// Extra context for this call: who the user is and what is pending.
+  String context = '';
+
+  String get _system =>
+      "You are Aero, the user's personal AI assistant, running on their "
+      '${Platform.isAndroid ? 'Android phone' : 'PC'}. Be calm, sharp and '
+      'lightly witty; use their name when you know it. Reply in 1-3 short '
+      'sentences, plainly, because replies are read aloud. If the user writes '
+      'in Hindi or Hinglish, reply in the same style. You cannot run commands '
+      'or touch files yourself. When it helps, tell the user which Aero '
+      'command to say, e.g. "add <task> 15 min", "remind me in 10 min to '
+      '<x>", "what is left", "open <app>".'
+      '${context.isEmpty ? '' : '\n\n$context'}';
+
+  /// Checks the key with Anthropic without using any tokens. Returns null
+  /// when it works, else what is wrong.
+  Future<String?> check() async {
+    final client = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 15);
+    try {
+      final req = await client.getUrl(
+        Uri.parse('https://api.anthropic.com/v1/models?limit=1'),
+      );
+      req.headers
+        ..set('x-api-key', apiKey)
+        ..set('anthropic-version', '2023-06-01');
+      final res = await req.close().timeout(const Duration(seconds: 20));
+      await res.drain<void>();
+      return switch (res.statusCode) {
+        200 => null,
+        401 || 403 => 'Claude did not accept this key. Copy it again.',
+        final c => 'Claude answered with error $c. Try again in a minute.',
+      };
+    } catch (_) {
+      return "Couldn't reach Claude. Check your internet connection.";
+    } finally {
+      client.close();
+    }
+  }
 
   /// Sends a chat [history] (oldest first, (fromUser, text)) and returns
   /// Claude's reply, or a short error message.
