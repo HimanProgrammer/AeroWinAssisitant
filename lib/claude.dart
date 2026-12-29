@@ -222,7 +222,18 @@ class Claude {
     }
   }
 
+  /// Tries again when Claude is busy, waiting a little longer each time.
   Future<({String? text, String? error})> _send(
+    Map<String, Object> body,
+  ) async {
+    for (var attempt = 0; ; attempt++) {
+      final r = await _sendOnce(body);
+      if (!r.busy || attempt >= 2) return (text: r.text, error: r.error);
+      await Future<void>.delayed(Duration(seconds: 2 << attempt));
+    }
+  }
+
+  Future<({String? text, String? error, bool busy})> _sendOnce(
     Map<String, Object> body,
   ) async {
     // Server-side fallback: if a request is declined, the API retries it on
@@ -241,7 +252,17 @@ class Claude {
         ..contentType = ContentType.json;
       req.add(utf8.encode(jsonEncode(body)));
       final res = await req.close().timeout(const Duration(minutes: 3));
-      final raw = await utf8.decoder.bind(res).join();
+      final raw = await utf8.decoder
+          .bind(res)
+          .join()
+          .timeout(const Duration(minutes: 3));
+      if (res.statusCode == 429 || res.statusCode >= 500) {
+        return (
+          text: null,
+          error: 'Claude is busy right now. Please try again in a minute.',
+          busy: true,
+        );
+      }
       final m = jsonDecode(raw) as Map<String, dynamic>;
       if (res.statusCode != 200) {
         final msg =
@@ -250,12 +271,13 @@ class Claude {
           return (
             text: null,
             error: 'Claude rejected the API key. Set it again with: claude key <your key>',
+            busy: false,
           );
         }
-        return (text: null, error: 'Claude error: $msg');
+        return (text: null, error: 'Claude error: $msg', busy: false);
       }
       if (m['stop_reason'] == 'refusal') {
-        return (text: null, error: "Claude declined that request.");
+        return (text: null, error: "Claude declined that request.", busy: false);
       }
       final text = (m['content'] as List)
           .cast<Map<String, dynamic>>()
@@ -264,10 +286,10 @@ class Claude {
           .join()
           .trim();
       return text.isEmpty
-          ? (text: null, error: 'Claude sent an empty reply.')
-          : (text: text, error: null);
+          ? (text: null, error: 'Claude sent an empty reply.', busy: false)
+          : (text: text, error: null, busy: false);
     } catch (e) {
-      return (text: null, error: "Couldn't reach Claude: $e");
+      return (text: null, error: "Couldn't reach Claude: $e", busy: false);
     } finally {
       client.close();
     }
